@@ -13,7 +13,7 @@ CONFIG_PATH = ROOT / "config.ini"
 LOG_DIR = ROOT / "logs"
 DATA_DIR = ROOT / "data"
 
-SECTIONS = ("esp32", "outlook", "tasks")
+SECTIONS = ("esp32", "outlook")
 
 
 def load_config(required: bool = True) -> configparser.ConfigParser:
