@@ -1,15 +1,16 @@
 /*
-  tasks.h - Pending tasks pushed by the PC task page
-  --------------------------------------------------
-  No hardware access: the sketch feeds it the body of each push and the UI reads the list.
-  Sync is one way, PC => board: each push replaces the whole list.
+  tasks.h - Pending tasks downloaded from the tasks server
+  --------------------------------------------------------
+  No hardware access: the sketch feeds it the body the server sends (see tasks_client.h)
+  and the UI reads the list. Sync is one way, server => board: each body replaces the
+  whole list.
 
-  Push format (UTF-8 text, one record per line, fields separated by tabs), already in
-  display order (the order set on the PC page). Header in push_body.h:
-    v2    <pc_now_epoch>  <content_hash>  <pending_on_pc>
-    <id>  <priority 0|1>  <text>
-  <pending_on_pc> is how many pending tasks the PC has: it sends at most TASKS_MAX_ITEMS.
-  Bodies with a v1 header (no hash, no total) are still accepted.
+  Format (UTF-8 text, one record per line, fields separated by tabs), already in display
+  order (the order set on the page). Header in push_body.h:
+    v2    <server_now_epoch>  <content_hash>  <pending_on_server>
+    <id>  <priority 0|1>      <text>
+  <pending_on_server> is how many pending tasks there are: the server sends at most
+  TASKS_MAX_ITEMS. Bodies with a v1 header (no hash, no total) are still accepted.
 */
 #pragma once
 
@@ -26,20 +27,27 @@ struct Task {
 
 class TaskList {
 public:
-  // Replaces the list with the pushed tasks (latest version wins). Returns the number
-  // of tasks pushed, or -1 if the body is malformed (the old list is kept).
+  // Replaces the list with the received tasks (latest version wins). Returns the number
+  // of tasks received, or -1 if the body is malformed (the old list is kept).
   int update(const char *body, time_t receivedAt);
 
-  // Tasks pushed beyond TASKS_MAX_ITEMS in the last update.
+  // The server confirmed the list is current (304): it counts as up to date as of `at`.
+  void markChecked(time_t at)
+  {
+    if (hasData()) _lastUpdate = at;
+  }
+
+  // Tasks received beyond TASKS_MAX_ITEMS in the last update.
   int dropped() const { return _dropped; }
 
   int count() const { return _count; }
-  // Pending tasks on the PC: at least count(), more when they did not all fit.
+  // Pending tasks on the server: at least count(), more when they did not all fit.
   int total() const { return _total; }
   const Task &at(int i) const { return _tasks[i]; }
   bool hasData() const { return _lastUpdate != 0; }
   time_t lastUpdate() const { return _lastUpdate; }
-  // Hash of the content, as computed by the PC ("" for v1 bodies or no data yet).
+  // Hash of the content, as computed by the server ("" for v1 bodies or no data yet).
+  // Sent back in If-None-Match, so an unchanged list costs a 304.
   const char *hash() const { return _hash; }
 
 private:

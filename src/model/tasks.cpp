@@ -21,7 +21,7 @@ int TaskList::update(const char *body, time_t receivedAt)
   PushHeader header;
   if (!parseHeader(line, header)) return -1;
 
-  // Static: too big for the stack of the web server's handler on top of everything else
+  // Static: kept off the stack of the HTTP request that delivers it
   static Task parsed[TASKS_MAX_ITEMS];
   int count = 0;
   int pushed = 0;
@@ -33,7 +33,7 @@ int TaskList::update(const char *body, time_t receivedAt)
     if (n < 3) return -1;
 
     pushed++;
-    if (count == TASKS_MAX_ITEMS) {  // The PC sends them in display order: drop the last
+    if (count == TASKS_MAX_ITEMS) {  // Sent in display order: drop the last
       dropped++;
       continue;
     }

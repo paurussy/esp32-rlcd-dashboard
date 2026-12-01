@@ -43,12 +43,12 @@ void drawTaskRow(U8G2 &g, const Task &task, int y, bool selected)
   g.setDrawColor(1);
 }
 
-// Tasks scrolled out of view above and below the list, and the ones only on the PC.
-void drawTasksOverflow(U8G2 &g, int above, int below, int onPc)
+// Tasks scrolled out of view above and below the list, and the ones only on the server.
+void drawTasksOverflow(U8G2 &g, int above, int below, int onServer)
 {
-  if (above == 0 && below == 0 && onPc == 0) return;
+  if (above == 0 && below == 0 && onServer == 0) return;
   char text[72], extra[32] = "";
-  if (onPc > 0) snprintf(extra, sizeof(extra), "%s%d only on the PC", above || below ? ", " : "", onPc);
+  if (onServer > 0) snprintf(extra, sizeof(extra), "%s%d only on the server", above || below ? ", " : "", onServer);
   if (above > 0 && below > 0) snprintf(text, sizeof(text), "%d above, %d below%s", above, below, extra);
   else if (above > 0)         snprintf(text, sizeof(text), "%d more above%s", above, extra);
   else if (below > 0)         snprintf(text, sizeof(text), "%d more below%s", below, extra);
@@ -61,12 +61,12 @@ void drawTasksFooter(U8G2 &g, const TasksView &t)
 {
   char left[48], hm[8];
   formatHM(t.lastUpdate, hm, sizeof(hm));
-  if (!t.hasData)        strcpy(left, "Waiting for the PC task page");
-  else if (t.pcOffline) {
+  if (!t.hasData)        strcpy(left, "Waiting for the task server");
+  else if (t.serverOffline) {
     formatHM(t.lastContact, hm, sizeof(hm));
-    snprintf(left, sizeof(left), "PC offline since %s", hm);
+    snprintf(left, sizeof(left), "Server offline since %s", hm);
   }
-  else if (t.stale)      snprintf(left, sizeof(left), "No update from the PC since %s", hm);
+  else if (t.stale)      snprintf(left, sizeof(left), "No update from server since %s", hm);
   else               snprintf(left, sizeof(left), "Synced %s", hm);
   drawFooterText(g, left, t.list->count() > 0 ? "BOOT: next" : "KEY: screen");
 }
@@ -82,7 +82,7 @@ void uiDrawTasks(U8G2 &g, const DashboardState &s, const TasksView &t)
   const int count = t.list->count();
   if (count == 0) {
     if (t.hasData) drawMessage(g, 160, "Nothing pending", nullptr);
-    else           drawMessage(g, 150, "No tasks yet", "Open the task page on your PC");
+    else           drawMessage(g, 150, "No tasks yet", "Add them on the task page");
   } else {
     const int selected = constrain(t.selected, 0, count - 1);
     const int first = selected >= TASK_ROWS ? selected - TASK_ROWS + 1 : 0;  // Scrolls only when needed

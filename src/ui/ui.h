@@ -70,11 +70,11 @@ struct TasksView {
   time_t now = 0;                   // Unix time; formatted with the local time zone
   const TaskList *list = nullptr;   // Pending tasks, in display order
   int selected = 0;                 // Index into `list`
-  bool hasData = false;             // Received at least one push from the PC
-  time_t lastUpdate = 0;
-  bool stale = false;               // No push for TASKS_STALE_MIN minutes
-  bool pcOffline = false;           // POWER_SAVING off: no sign of the PC for PC_OFFLINE_MIN
-  time_t lastContact = 0;           // Last sign of the PC
+  bool hasData = false;             // Downloaded at least once from the tasks server
+  time_t lastUpdate = 0;            // Last download that found the list current (200 or 304)
+  bool stale = false;               // No download for TASKS_STALE_MIN minutes
+  bool serverOffline = false;       // POWER_SAVING off: no answer for TASKS_SERVER_OFFLINE_MIN
+  time_t lastContact = 0;           // Last answer from the server
 };
 
 void uiDrawSplash(U8G2 &g, const char *message);
