@@ -1,7 +1,7 @@
 """
-store.py - The tasks, persisted in a JSON file, and the body the board receives
--------------------------------------------------------------------------------
-The wire format is described in src/model/tasks.h.
+store.py - The tasks, persisted in a JSON file, and the body the board downloads
+--------------------------------------------------------------------------------
+The wire format is described in board_format.py (and src/model/tasks.h).
 """
 
 import json
@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
 
-from rlcd.board import TASK_TEXT_BYTES, TASKS_MAX_ITEMS, fit_utf8, make_body
+from .board_format import TASK_TEXT_BYTES, TASKS_MAX_ITEMS, fit_utf8, make_body
 
 log = logging.getLogger(__name__)
 
@@ -89,10 +89,9 @@ def clean_task(raw, where: str = "") -> dict:
 
 
 class TaskStore:
-    """Thread-safe: the web server and the push to the board both use it.
+    """Thread-safe: every request runs in its own thread.
 
-    `revision` grows with every change, so the delivery can tell exactly which version
-    reached the board; `changed` is set on every change, to push without waiting.
+    `revision` grows with every change (the page uses it to tell whether its view is current).
     """
 
     def __init__(self, path: Path):
@@ -102,7 +101,6 @@ class TaskStore:
         self._tasks: list[Task] = []
         self._next_id = 1
         self._revision = 1
-        self.changed = threading.Event()
         self._updated_at = int(path.stat().st_mtime) if path.exists() else 0
         self._load()
 
@@ -145,7 +143,6 @@ class TaskStore:
         if backup and self._path.exists():
             shutil.copyfile(self._path, self._backup)
         os.replace(tmp, self._path)
-        self.changed.set()
 
     # ----- queries -----
     @property
@@ -300,8 +297,8 @@ class TaskStore:
             return {"ok": True, "mode": mode, "added": added, "skipped": skipped, "total": len(self._tasks)}
 
     # ----- the board -----
-    def board_body(self) -> tuple[str, int]:
-        """The push body and the revision it belongs to.
+    def board_body(self) -> tuple[str, str]:
+        """The body the board downloads and its content hash.
 
         The pending tasks in the order the board shows them (the list order), at most what the
         board keeps, each text cut to what it stores. The header carries the total number of
@@ -309,6 +306,5 @@ class TaskStore:
         """
         with self._lock:
             pending = [t for t in self._tasks if not t.done]
-            revision = self._revision
-        lines = [f"{t.id}\t{int(t.high)}\t{fit_utf8(t.text, TASK_TEXT_BYTES)}" for t in pending[:TASKS_MAX_ITEMS]]
-        return make_body(lines, extra=(len(pending),)), revision
+        lines = [f"{t.id}	{int(t.high)}	{fit_utf8(t.text, TASK_TEXT_BYTES)}" for t in pending[:TASKS_MAX_ITEMS]]
+        return make_body(lines, extra=(len(pending),))

@@ -1,0 +1,71 @@
+# Task list server for the ESP32 RLCD dashboard, published with a Cloudflare Tunnel.
+#
+#   cp .env.example .env          # then edit .env
+#   docker compose up -d --build
+#
+# Services:
+#   tasks        The page and the board's endpoint (port 8765 inside the compose network;
+#                also on 127.0.0.1:8765 of the host, to try it from the server itself).
+#   cloudflared  Connects to Cloudflare and forwards https://<your hostname> to http://tasks:8765.
+#                No port is opened on the router. Leave CLOUDFLARE_TUNNEL_TOKEN empty and start
+#                only "tasks" (docker compose up -d tasks) to use your own reverse proxy instead.
+# See README.md for the Cloudflare side.
+
+name: rlcd-tasks
+
+services:
+  tasks:
+    build: .
+    image: rlcd-tasks-server:local
+    restart: unless-stopped
+    # Only the TASKS_* settings: the tunnel token stays out of this container
+    environment:
+      TASKS_BOARD_TOKEN: ${TASKS_BOARD_TOKEN:-}
+      TASKS_WEB_PASSWORD: ${TASKS_WEB_PASSWORD:-}
+      TASKS_SESSION_DAYS: ${TASKS_SESSION_DAYS:-30}
+      TASKS_ALLOW_NO_WEB_PASSWORD: ${TASKS_ALLOW_NO_WEB_PASSWORD:-}
+      TASKS_ALLOWED_HOSTS: ${TASKS_ALLOWED_HOSTS:-}
+      TASKS_TRUST_PROXY: ${TASKS_TRUST_PROXY:-1}
+      TASKS_BOARD_SEEN_MIN: ${TASKS_BOARD_SEEN_MIN:-20}
+      TASKS_LOG_LEVEL: ${TASKS_LOG_LEVEL:-INFO}
+      TASKS_DATA_DIR: /data
+      TASKS_PORT: "8765"
+    volumes:
+      - tasks-data:/data
+    ports:
+      - "127.0.0.1:${TASKS_HOST_PORT:-8765}:8765"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"
+
+  cloudflared:
+    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:-2026.11.2}
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      tasks:
+        condition: service_healthy
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"
+
+volumes:
+  tasks-data:
