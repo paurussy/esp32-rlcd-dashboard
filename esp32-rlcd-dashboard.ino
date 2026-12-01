@@ -9,18 +9,20 @@
     - Header with WiFi signal (only while connected) and battery level
     - Today's Teams/Outlook meetings pushed from a PC (pc/calendar_bridge),
       with beeps 5 minutes before and at the start
-    - Pending tasks from a small web page on a PC (pc/tasks_server)
+    - Pending tasks downloaded from the tasks server (server/), a small web page
+      that can run in Docker on the internet or on a PC of the same network
     - KEY switches screens; BOOT cycles the charts (dashboard), mutes the beeps
       (calendar) or selects the next task (tasks)
-    - The calendar and tasks screens are turned on by CALENDAR_TOKEN and
-      TASKS_TOKEN in secrets.h
+    - The calendar screen is turned on by CALENDAR_TOKEN, the tasks screen by
+      TASKS_URL and TASKS_TOKEN, all in secrets.h
 
   Built to run on little power: the screen is redrawn once per minute (or on a
   button press), the CPU light-sleeps in between, Bluetooth is never started and
   WiFi is only on during short windows (see WIFI_WINDOW_PERIOD_MIN) to take the
-  calendar and tasks from the PC and, once an hour, to re-sync the clock.
+  calendar from the PC, download the tasks and, once an hour, re-sync the clock.
   With POWER_SAVING off (config.h) the board stays awake with WiFi connected
-  24/7, the PC pushes only what changed and no battery level is shown.
+  24/7, the PC pushes only what changed, the tasks are downloaded every minute
+  and no battery level is shown.
 
   All settings live in config.h; WiFi credentials go in secrets.h
   (copy secrets.example.h). See README.md for build instructions.
@@ -44,6 +46,7 @@
 #include "src/model/tasks.h"
 #include "src/net/network.h"
 #include "src/net/push_server.h"
+#include "src/net/tasks_client.h"
 #include "src/ui/ui.h"
 
 // ---------------- Hardware ----------------
@@ -62,7 +65,7 @@ static float humidityPct = NAN;
 static Calendar calendar;
 static TaskList tasks;
 static int taskSelected = 0;         // Index into tasks, moved with BOOT on the tasks screen
-static uint32_t taskSelectedId = 0;  // Id of that task: a push keeps the selection on it
+static uint32_t taskSelectedId = 0;  // Id of that task: a new list keeps the selection on it
 
 enum class Screen { Dashboard, Calendar, Tasks };
 static Screen screen = Screen::Dashboard;
@@ -73,17 +76,18 @@ static time_t lastNtpEpoch = 0;      // When (RTC time) it last did
 static bool ntpFailed = false;       // Last attempt failed: retry with growing waits
 static uint8_t ntpFailures = 0;      // Failed attempts in a row
 static time_t ntpAttemptEpoch = 0;   // When the last one was made
-static bool clockFromPc = false;     // Not synced by NTP yet, but set from the time the PC sent
+static bool clockFromPc = false;     // Not synced by NTP yet, but set from the time the PC or the tasks server sent
 
-static bool windowOpen = false;      // WiFi up and listening for the PC
+static bool windowOpen = false;      // WiFi up (listening for the PC when the calendar is enabled)
 static bool calendarServed = false;  // Received in this window
-static bool tasksServed = false;
+static bool tasksServed = false;     // Downloaded (or tried) in this window
 static bool windowServed = false;    // Everything enabled received in this window: don't reopen
 static uint32_t closeAtMs = 0;       // Pending close after a push (0 = none)
 static uint32_t windowActivityMs = 0;  // Window opened, or last push received
 static uint8_t pendingPush = 0;      // PUSH_* flags received while busy (NTP, connecting)
 static uint32_t linkLostMs = 0;      // POWER_SAVING off: when the WiFi link dropped (0 = up)
 static uint32_t lastLinkCheckMs = 0;
+static uint32_t lastTasksFetchMs = 0;  // POWER_SAVING off: when the tasks were last downloaded
 
 static bool booted = false;          // setup() finished: the screen can be redrawn
 static int lastMinute = -1;         // Minute of the last RTC reading handled
@@ -173,10 +177,10 @@ static bool syncTimeFromNtp()
   return true;
 }
 
-// Hook of the push server: the PC clock from the header of a push. Used only while NTP
-// never succeeded, when the RTC lost power or is clearly off: much better than the
-// compile time, and NTP keeps being retried.
-static void onPcTime(time_t pcNow)
+// Hook of the calendar push and the tasks download: the PC or server clock from the
+// header of the body. Used only while NTP never succeeded, when the RTC lost power or is
+// clearly off: much better than the compile time, and NTP keeps being retried.
+static void onRemoteTime(time_t pcNow)
 {
   constexpr time_t MIN_VALID_EPOCH = 1700000000;  // 2023: anything earlier is not a real clock
   if (timeSynced || !rtc.isPresent() || pcNow < MIN_VALID_EPOCH) return;
@@ -200,7 +204,7 @@ static void onPcTime(time_t pcNow)
   if (ntpAttemptEpoch > pcNow) ntpAttemptEpoch = pcNow;  // Clock moved back: keep the retry waits sane
   rtcTimeInvalid = false;
   clockFromPc = true;
-  Serial.printf("[time] Clock set from the PC (%ld s off): %04u-%02u-%02u %02u:%02u:%02u\n",
+  Serial.printf("[time] Clock set from the PC/server (%ld s off): %04u-%02u-%02u %02u:%02u:%02u\n",
                 static_cast<long>(skew), t.year, t.month, t.day, t.hour, t.minute, t.second);
 }
 
@@ -271,11 +275,42 @@ static void closeWindow()
   closeAtMs = 0;
 }
 
-// Brings WiFi up, starts listening for the PC and re-syncs the clock if due.
-// Without power saving it stays up until the connection drops.
+// Keeps the selection on the same task after a new list arrived, else on the same position.
+static void keepTaskSelection();
+
+// Starts downloading the tasks in the background (see tasks_client.h); loop() picks up the
+// result with handleTasksFetch(). With power saving, one attempt per window: a failure is
+// retried in the next one, not by keeping the radio on.
+static void fetchTasks()
+{
+  if (!TASKS_ENABLED || !wifiConnected()) return;
+  rtc.read(currentTime);
+  if (tasksFetchStart(tasks, nowEpoch())) lastTasksFetchMs = millis();
+}
+
+// A download finished: store the list and, with power saving, end the window once
+// everything enabled has arrived. True when something finished (the screen is redrawn:
+// at least the footer's sync time changed).
+static bool handleTasksFetch()
+{
+  if (!TASKS_ENABLED) return false;
+  rtc.read(currentTime);
+  const TasksFetch result = tasksFetchPoll(tasks, nowEpoch());
+  if (result == TasksFetch::None) return false;
+  if (result == TasksFetch::Updated) keepTaskSelection();
+  tasksServed = true;
+  if (POWER_SAVING && windowOpen && closeAtMs == 0 && (!CALENDAR_ENABLED || calendarServed)) {
+    windowServed = true;
+    closeAtMs = millis() | 1;  // 0 means none
+  }
+  return true;
+}
+
+// Brings WiFi up, starts listening for the PC, re-syncs the clock if due and downloads the
+// tasks. Without power saving it stays up until the connection drops.
 static void openWindow()
 {
-  if (POWER_SAVING && !PUSH_ENABLED && !ntpDue()) return;
+  if (POWER_SAVING && !PUSH_ENABLED && !TASKS_ENABLED && !ntpDue()) return;
 
   if (!wifiConnect(WIFI_CONNECT_TIMEOUT_MS, serviceButtonsWhileBusy)) {
     Serial.println(POWER_SAVING ? "[wifi] Could not connect, trying again in the next window"
@@ -289,10 +324,15 @@ static void openWindow()
   if (PUSH_ENABLED) pushServerStart();
 
   if (ntpDue()) syncTimeFromNtp();
+  fetchTasks();  // In the background: the window closes once it is done (handleTasksFetch)
   rtc.read(currentTime);
   lastMinute = currentTime.minute;  // The connection may have taken a while
 
-  if (POWER_SAVING && !PUSH_ENABLED) closeWindow();
+  // Nothing to wait for (no calendar push, no tasks): done for this window
+  if (POWER_SAVING && !PUSH_ENABLED && !TASKS_ENABLED) {
+    windowServed = true;
+    closeWindow();
+  }
 }
 
 // Radio on just long enough to retry a failed clock sync.
@@ -329,6 +369,7 @@ static void checkWifiLink()
 
 // Without power saving: WiFi always up. Connects when it is not (see checkWifiLink for drops)
 // and re-syncs the clock when due (after a failure, with the growing waits of ntpRetryMin).
+// The tasks are downloaded from loop(), every TASKS_POLL_SEC.
 static void keepWifiUp()
 {
   if (!wifiConfigured()) return;
@@ -400,11 +441,11 @@ static DashboardState dashboardState()
   return s;
 }
 
-// Without power saving the PC programs check in every minute: silence means the PC is off.
-static bool pcOffline(uint8_t feature, time_t now, time_t &lastContact)
+// Without power saving the PC (calendar) and the board (tasks) are in touch every minute:
+// silence for longer than `limitMin` means the other side is off or unreachable.
+static bool silentFor(time_t now, time_t lastContact, uint32_t limitMin)
 {
-  lastContact = PUSH_ENABLED ? pushServerLastContact(feature) : 0;
-  return !POWER_SAVING && lastContact != 0 && now - lastContact > static_cast<time_t>(PC_OFFLINE_MIN * 60);
+  return !POWER_SAVING && lastContact != 0 && now - lastContact > static_cast<time_t>(limitMin * 60);
 }
 
 static void drawCalendar()
@@ -415,7 +456,8 @@ static void drawCalendar()
   c.hasData = calendar.hasData();
   c.lastUpdate = calendar.lastUpdate();
   c.stale = POWER_SAVING && c.hasData && inActiveHours(currentTime) && c.now - c.lastUpdate > static_cast<time_t>(CALENDAR_STALE_MIN * 60);
-  c.pcOffline = pcOffline(PUSH_CALENDAR, c.now, c.lastContact);
+  c.lastContact = PUSH_ENABLED ? pushServerLastContact() : 0;
+  c.pcOffline = silentFor(c.now, c.lastContact, PC_OFFLINE_MIN);
 
   uiDrawCalendar(lcd.u8g2(), dashboardState(), c);
 }
@@ -429,7 +471,8 @@ static void drawTasks()
   t.hasData = tasks.hasData();
   t.lastUpdate = tasks.lastUpdate();
   t.stale = POWER_SAVING && t.hasData && inActiveHours(currentTime) && t.now - t.lastUpdate > static_cast<time_t>(TASKS_STALE_MIN * 60);
-  t.pcOffline = pcOffline(PUSH_TASKS, t.now, t.lastContact);
+  t.lastContact = tasksClientLastContact();
+  t.serverOffline = silentFor(t.now, t.lastContact, TASKS_SERVER_OFFLINE_MIN);
 
   uiDrawTasks(lcd.u8g2(), dashboardState(), t);
 }
@@ -488,8 +531,6 @@ static void handleKey()
   else screen = nextScreen();
 }
 
-// Keeps the selection on the same task after a push changed the list, else on the
-// same position.
 static void keepTaskSelection()
 {
   int found = -1;
@@ -547,8 +588,8 @@ static bool serviceButtons()
   return changed;
 }
 
-// Also answers the PC meanwhile (a push is not left waiting for an NTP reply); what it
-// brings is handled by the loop.
+// Also answers the PC meanwhile (a calendar push is not left waiting for an NTP reply);
+// what it brings is handled by the loop.
 static void serviceButtonsWhileBusy()
 {
   if (!booted) return;  // Splash still up: a latched press is served once the loop runs
@@ -606,7 +647,7 @@ static void printSummary()
   if (POWER_SAVING) Serial.printf("Battery : %.2f V (%d %%)\n", battery.voltage(), battery.percent());
   Serial.printf("WiFi    : %s\n", wifiConnected() ? WiFi.localIP().toString().c_str() : "off");
   Serial.printf("Power   : %s\n", POWER_SAVING ? "saving (light sleep, WiFi windows)"
-                                               : "always on (WiFi 24/7, PC pushes on changes)");
+                                               : "always on (WiFi 24/7, PC pushes on changes, tasks every minute)");
   char windows[32] = "WiFi always on";
   if (POWER_SAVING) {
     snprintf(windows, sizeof(windows), "WiFi windows every %lu min",
@@ -617,7 +658,7 @@ static void printSummary()
     Serial.printf("Calendar: http://%s.local/calendar (%s)\n", MDNS_HOSTNAME, windows);
   }
   if (TASKS_ENABLED) {
-    Serial.printf("Tasks   : http://%s.local/tasks (%s)\n", MDNS_HOSTNAME, windows);
+    Serial.printf("Tasks   : %s (%s)\n", TASKS_URL, POWER_SAVING ? windows : "downloaded every minute");
   }
 }
 
@@ -670,9 +711,20 @@ void setup()
   if (PUSH_ENABLED && wifiConfigured()) {
     PushHooks hooks;
     hooks.now = nowEpoch;
-    hooks.pcTime = onPcTime;
+    hooks.pcTime = onRemoteTime;
     hooks.clockValid = clockValidHook;
-    pushServerBegin(CALENDAR_ENABLED ? &calendar : nullptr, TASKS_ENABLED ? &tasks : nullptr, hooks);
+    pushServerBegin(&calendar, hooks);
+  }
+  tasksClientBegin(onRemoteTime);
+
+  // The tasks right away, window or not: the screen is not left empty until the next one.
+  // Waited for here (the splash is up anyway): with power saving WiFi may go off just below.
+  if (TASKS_ENABLED && wifiConnected()) {
+    uiDrawSplash(lcd.u8g2(), "Downloading tasks...");
+    fetchTasks();
+    while (tasksFetchBusy()) delay(50);
+    handleTasksFetch();
+    if (POWER_SAVING && !PUSH_ENABLED && windowActiveAt(currentTime)) windowServed = true;
   }
 
   // Booted inside a window (or without power saving): stay up for the PC. Otherwise
@@ -713,10 +765,11 @@ static esp_sleep_wakeup_cause_t sleepUntilNextMinute()
   return esp_sleep_get_wakeup_cause();
 }
 
-// No power saving, radio on, a beep playing or a button still down: stay awake and poll.
+// No power saving, radio on, a download or a beep in progress, or a button still down:
+// stay awake and poll.
 static bool mustStayAwake()
 {
-  return !POWER_SAVING || windowOpen || speaker.isPlaying() || !bootButton.idle() ||
+  return !POWER_SAVING || windowOpen || tasksFetchBusy() || speaker.isPlaying() || !bootButton.idle() ||
          (PAGE_COUNT > 1 && !keyButton.idle());
 }
 
@@ -756,10 +809,6 @@ void loop()
       checkCalendarAlerts();
       calendarServed = true;
     }
-    if (pushed & PUSH_TASKS) {
-      keepTaskSelection();
-      tasksServed = true;
-    }
     // Without power saving the window never closes
     if (POWER_SAVING && (!CALENDAR_ENABLED || calendarServed) && (!TASKS_ENABLED || tasksServed)) {
       windowServed = true;
@@ -767,22 +816,32 @@ void loop()
     }
     redraw = true;
   }
+  // A tasks download finished in the background (it may also end the window)
+  if (handleTasksFetch()) redraw = true;
   if (closeAtMs != 0 && static_cast<int32_t>(millis() - closeAtMs) >= 0) {
     closeWindow();
     redraw = true;  // The WiFi icon goes away
-  } else if (POWER_SAVING && windowOpen && closeAtMs == 0 && millis() - windowActivityMs >= WIFI_WINDOW_IDLE_SEC * 1000UL) {
-    Serial.println("[wifi] No push from the PC, closing the window");
+  } else if (POWER_SAVING && windowOpen && closeAtMs == 0 && !tasksFetchBusy() &&
+             millis() - windowActivityMs >= WIFI_WINDOW_IDLE_SEC * 1000UL) {
+    Serial.println(CALENDAR_ENABLED ? "[wifi] No push from the PC, closing the window"
+                                    : "[wifi] Nothing more to do, closing the window");
     windowServed = true;  // Do not reopen it in the next minute of this window
     closeWindow();
     redraw = true;
   }
 
-  const uint32_t now = millis();
+  uint32_t now = millis();
   if (!POWER_SAVING && now - lastLinkCheckMs >= WIFI_LINK_CHECK_MS) {
     lastLinkCheckMs = now;
     const bool wasOpen = windowOpen;
     checkWifiLink();
     if (windowOpen != wasOpen) redraw = true;
+  }
+  // Without power saving the tasks are downloaded every TASKS_POLL_SEC (a 304 when unchanged),
+  // in the background: handleTasksFetch() picks up the result in a later pass.
+  if (!POWER_SAVING && TASKS_ENABLED && windowOpen && wifiConnected() && !tasksFetchBusy() &&
+      now - lastTasksFetchMs >= TASKS_POLL_SEC * 1000UL) {
+    fetchTasks();
   }
   if (timerWake || now - lastClockPollMs >= CLOCK_POLL_MS) {
     lastClockPollMs = now;

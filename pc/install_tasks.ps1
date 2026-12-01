@@ -1,22 +1,22 @@
 <#
-  install_tasks.ps1 - Installs the PC programs as scheduled tasks
+  install_tasks.ps1 - Installs the calendar bridge as scheduled tasks
 
     "RLCD Teams calendar bridge"  calendar_bridge --once, hidden, every 15 minutes just
                                   before the board switches its WiFi on (:59, :14, :29,
                                   :44). Only while you are signed in (Outlook needs your
                                   session). Every minute, at any hour, when the board's
                                   power saving is off ([esp32] power_saving = false).
-    "RLCD tasks server"           tasks_server, started at sign-in and kept running. Only
-                                  if config.ini has a [tasks] token. With power saving off
-                                  it starts with a full sync of the tasks.
     "RLCD calendar full sync"     Only with power saving off: calendar_bridge --once
                                   --resync at sign-in, so a board switched on with the PC
                                   gets the calendar even if it did not change.
 
+  The task list is no longer a PC program: it is the tasks server in server/ (Docker),
+  which the board downloads from. The "RLCD tasks server" task of earlier versions is
+  removed if found.
+
   Usage:   powershell -ExecutionPolicy Bypass -File install_tasks.ps1
   Remove:  Unregister-ScheduledTask -TaskName "RLCD Teams calendar bridge"
            Unregister-ScheduledTask -TaskName "RLCD calendar full sync"
-           Unregister-ScheduledTask -TaskName "RLCD tasks server"
 #>
 $ErrorActionPreference = "Stop"
 
@@ -89,21 +89,11 @@ if (-not $powerSaving) {
   Write-Host "Removed '$resyncTaskName': power saving is on"
 }
 
-# ---------------- Tasks server ----------------
-# Only with [tasks] token in config.ini (the board ignores tasks otherwise); a task left
-# from an earlier install is removed.
-$tasksToken = & $python -c "import configparser, sys; c = configparser.ConfigParser(); c.read(sys.argv[1], encoding='utf-8'); print(c.get('tasks', 'token', fallback='').strip())" $configPath
-if ($tasksToken) {
-  $tasksAction = New-ScheduledTaskAction -Execute $pythonw -Argument "-m tasks_server" -WorkingDirectory $PSScriptRoot
-  $tasksTrigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-  # No time limit; restarted if it ever dies
-  $tasksSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
-    -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-  Register-ScheduledTask -TaskName $tasksTaskName -Action $tasksAction -Trigger $tasksTrigger -Settings $tasksSettings -Force | Out-Null
-  Start-ScheduledTask -TaskName $tasksTaskName
-  Write-Host "Installed '$tasksTaskName': starts at sign-in and is running now (http://localhost:8765, $pythonw -m tasks_server)"
-} elseif (Get-ScheduledTask -TaskName $tasksTaskName -ErrorAction SilentlyContinue) {
+# ---------------- Tasks server of earlier versions ----------------
+# The task list now runs as a server (server/, Docker) that the board downloads from:
+# the scheduled task that ran it on this PC is no longer needed.
+if (Get-ScheduledTask -TaskName $tasksTaskName -ErrorAction SilentlyContinue) {
+  Stop-ScheduledTask -TaskName $tasksTaskName -ErrorAction SilentlyContinue
   Unregister-ScheduledTask -TaskName $tasksTaskName -Confirm:$false
-  Write-Host "Removed '$tasksTaskName': no [tasks] token in config.ini"
+  Write-Host "Removed '$tasksTaskName': the task list now runs in server/ (see server/README.md)"
 }

@@ -14,13 +14,16 @@
 #error "secrets.h not found: copy secrets.example.h to secrets.h and set your WiFi credentials."
 #endif
 
-// Each PC feature is turned on by its token in secrets.h and ignored (no screen, no
-// endpoint) when the token is missing or empty. Older secrets.h files predate them.
+// Each feature is turned on by its settings in secrets.h and ignored (no screen, no
+// endpoint) when they are missing or empty. Older secrets.h files predate them.
 #ifndef CALENDAR_TOKEN
 #define CALENDAR_TOKEN ""
 #endif
 #ifndef TASKS_TOKEN
 #define TASKS_TOKEN ""
+#endif
+#ifndef TASKS_URL
+#define TASKS_URL ""
 #endif
 
 // ============================================================
@@ -70,12 +73,14 @@ constexpr uint8_t I2C_ADDR_ES8311   = 0x18;  // Audio codec (speaker)
 // ============================================================
 // true  (default): built to run on battery. The CPU light-sleeps between minutes and
 //       WiFi is only on during short windows (WIFI_WINDOW_* below) within the
-//       active hours; the PC pushes the calendar and tasks inside those windows.
+//       active hours; the PC pushes the calendar and the board downloads the tasks
+//       inside those windows.
 // false: for a board that is always on USB. WiFi stays connected 24/7 (reconnecting
 //       if it drops), the board never sleeps, the clock shows the seconds and the
 //       screen is redrawn every second, the PC checks every minute at any hour
-//       and pushes only what changed, the header shows no battery level and there
-//       is no "No update from the PC" warning. The WIFI_WINDOW_* and WIFI_ACTIVE_*
+//       and pushes only what changed, the board downloads the tasks every minute
+//       (TASKS_POLL_SEC), the header shows no battery level and there is no
+//       "No update from the PC" warning. The WIFI_WINDOW_* and WIFI_ACTIVE_*
 //       settings are ignored.
 // Must match power_saving in the [esp32] section of pc/config.ini (then run
 // pc/install_tasks.ps1 again so the calendar task is scheduled every minute).
@@ -96,7 +101,7 @@ constexpr uint32_t NTP_RESPONSE_TIMEOUT_MS = 8000;
 // WiFi is off except during short windows, one every WIFI_WINDOW_PERIOD_MIN
 // minutes (within the active hours below): it opens at minute 14, 29, 44, 59 (period - 1) and closes at 01, 16,
 // 31, 46 (or as soon as the work is done). The PC bridge pushes the calendar
-// inside the window (see pc/).
+// inside the window (see pc/) and the board downloads the tasks from the server.
 constexpr uint32_t WIFI_WINDOW_PERIOD_MIN = 15;
 constexpr uint32_t WIFI_WINDOW_OPEN_BEFORE_MIN = 1;   // Opens this many minutes before the slot
 constexpr uint32_t WIFI_WINDOW_CLOSE_AFTER_MIN = 1;   // Closes this many minutes after it
@@ -108,7 +113,8 @@ constexpr uint32_t WIFI_ACTIVE_FROM_HOUR  = 8;
 constexpr uint32_t WIFI_ACTIVE_UNTIL_HOUR = 17;
 
 // A window closes early when the PC has not pushed anything this long after it
-// opened (or after its last push): the PC programs push as soon as it opens.
+// opened (or after its last push): the calendar bridge pushes as soon as it opens.
+// Without the calendar it closes right after the tasks are downloaded.
 constexpr uint32_t WIFI_WINDOW_IDLE_SEC = 45;
 
 // The window that finds the last NTP sync older than NTP_RESYNC_MIN also
@@ -148,17 +154,18 @@ constexpr float BATTERY_ABSENT_BELOW_V = 2.5f;  // Below this: USB power only
 constexpr float BATTERY_FULL_ABOVE_V   = 4.15f; // Above this: charging / charged
 
 // ============================================================
-//                    PC PUSH (CALENDAR AND TASKS)
+//                 CALENDAR (PC PUSH) AND TASKS (PULL)
 // ============================================================
-// Two PC programs (pc/) push to http://<MDNS_HOSTNAME>.local:
-// today's Outlook meetings to /calendar and the task list to /tasks. Each one
-// is enabled by its token in secrets.h (CALENDAR_TOKEN, TASKS_TOKEN) and adds a
-// screen; the calendar also enables the speaker (meeting beeps). With more than
-// one screen, the KEY button switches between them.
-// The board only listens during the WiFi windows, so the PC must push inside them.
+// Calendar: a PC program (pc/calendar_bridge) pushes today's Outlook meetings to
+// http://<MDNS_HOSTNAME>.local/calendar. Enabled by CALENDAR_TOKEN in secrets.h; it
+// also enables the speaker (meeting beeps). The board only listens during the WiFi
+// windows, so the PC must push inside them.
+// Tasks: the board downloads them from the tasks server (server/) at TASKS_URL.
+// Enabled by TASKS_URL and TASKS_TOKEN in secrets.h.
+// Each feature adds a screen; with more than one, the KEY button switches between them.
 constexpr bool CALENDAR_ENABLED = sizeof(CALENDAR_TOKEN) > 1;
-constexpr bool TASKS_ENABLED = sizeof(TASKS_TOKEN) > 1;
-constexpr bool PUSH_ENABLED = CALENDAR_ENABLED || TASKS_ENABLED;
+constexpr bool TASKS_ENABLED = sizeof(TASKS_TOKEN) > 1 && sizeof(TASKS_URL) > 1;
+constexpr bool PUSH_ENABLED = CALENDAR_ENABLED;  // The push server only receives the calendar
 constexpr int  PAGE_COUNT = 1 + (CALENDAR_ENABLED ? 1 : 0) + (TASKS_ENABLED ? 1 : 0);
 
 constexpr const char *MDNS_HOSTNAME = "rlcd-dashboard";
@@ -173,15 +180,26 @@ constexpr uint32_t CALENDAR_ALERT_LATE_SEC   = 60;  // Start alerts missed by mo
 constexpr uint32_t CALENDAR_STALE_MIN        = 35;
 
 // Tasks
-constexpr int      TASKS_MAX_ITEMS = 20;  // Kept in RAM (pc/rlcd/board.py must use the same)
-constexpr uint32_t TASKS_STALE_MIN = 35;  // Same as CALENDAR_STALE_MIN
+constexpr int      TASKS_MAX_ITEMS = 20;  // Kept in RAM (server/tasks_server/board_format.py must use the same)
+// Warn when no download succeeded for this long (two missed 15 min windows). Only with POWER_SAVING.
+constexpr uint32_t TASKS_STALE_MIN = 35;
+// Without POWER_SAVING: how often the tasks are downloaded (a 304 with no body when unchanged),
+// and after how long without an answer the screen shows "Server offline since HH:MM".
+constexpr uint32_t TASKS_POLL_SEC = 60;
+constexpr uint32_t TASKS_SERVER_OFFLINE_MIN = 3;
+// Per request (connection, TLS handshake and answer each get this long)
+constexpr uint32_t TASKS_HTTP_TIMEOUT_MS = 8000;
+// The download runs in its own FreeRTOS task, so the screen and the buttons never wait for
+// it: on core 0 (loop() runs on core 1), with a stack deep enough for the TLS handshake.
+constexpr int      TASKS_FETCH_CORE = 0;
+constexpr uint32_t TASKS_FETCH_STACK_BYTES = 12288;
 
-// Without POWER_SAVING the PC programs check in every minute (GET /status): after this
-// long without hearing from one, its screen shows "PC offline since HH:MM".
+// Without POWER_SAVING the calendar bridge checks in every minute (GET /status): after this
+// long without hearing from it, the calendar screen shows "PC offline since HH:MM".
 constexpr uint32_t PC_OFFLINE_MIN = 3;
 
-// While the clock has never been synced, the time the PC sends with each push sets it
-// when the RTC lost power, or when it is this far off.
+// While the clock has never been synced, the time the PC (calendar push) or the tasks
+// server sends sets it when the RTC lost power, or when it is this far off.
 constexpr uint32_t PC_TIME_MAX_SKEW_SEC = 120;
 
 // Beeps

@@ -7,7 +7,7 @@ Desk clock and indoor climate dashboard for the
 - Large clock from the on-board PCF85063 RTC, re-synced via NTP every hour
 - Low power by design: one screen refresh per minute, CPU light sleep, no
   Bluetooth, WiFi on only in short windows (see [Power](#power)); for a board
-  always on USB, power saving can be turned off (WiFi 24/7, PC pushes every minute)
+  always on USB, power saving can be turned off (WiFi 24/7, updates every minute)
 - Full date line
 - Temperature and humidity (SHTC3) with comfort labels, min/max and a chart that always fills its width (1 min per point at first, then 5 min, up to 15 min per point for ~22 h)
 - Header with WiFi signal strength (only while connected), page dots and
@@ -15,9 +15,10 @@ Desk clock and indoor climate dashboard for the
 - Daily Teams/Outlook calendar: the meeting in progress and the next ones, with a
   beep 5 minutes before each meeting and another when it starts. A small PC
   program feeds it from Outlook (see [Teams calendar](#teams-calendar))
-- Pending tasks: a simple web page on your PC, synced with a tasks screen where
-  one-way PC => board, BOOT scrolls through them (see [Tasks](#tasks))
-- Calendar and tasks are optional: each is turned on by its token in `secrets.h`
+- Pending tasks: a small self-hosted web page (Docker, reachable from anywhere,
+  e.g. through a Cloudflare Tunnel) that the board downloads them from; BOOT
+  scrolls through them (see [Tasks](#tasks))
+- Calendar and tasks are optional: each is turned on by its settings in `secrets.h`
 
 ![Dashboard](docs/images/dashboard.png)
 
@@ -51,7 +52,7 @@ Desk clock and indoor climate dashboard for the
 </details>
 
 <details>
-<summary>Tasks before the first push</summary>
+<summary>Tasks before the first download</summary>
 
 ![No tasks yet](docs/images/tasks-empty.png)
 
@@ -74,20 +75,22 @@ esp32-rlcd-dashboard/
 │   │   └── button.h           #   Debounced button: clicks and long presses
 │   ├── net/                   # WiFi and what comes over it
 │   │   ├── network.*          #   WiFi connection and NTP time
-│   │   └── push_server.*      #   HTTP endpoints the PC pushes to, mDNS
+│   │   ├── push_server.*      #   HTTP endpoints the PC pushes the calendar to, mDNS
+│   │   └── tasks_client.*     #   Downloads the tasks from the tasks server
 │   ├── model/                 # Plain data and logic (no hardware access)
 │   │   ├── calendar.*         #   Today's meetings and their alerts
-│   │   ├── tasks.*            #   Pending tasks pushed by the PC
+│   │   ├── tasks.*            #   Pending tasks downloaded from the server
 │   │   ├── history.h          #   Sample history for the charts
 │   │   ├── date_time.h        #   DateTime struct and helpers
-│   │   └── push_body.h        #   Parsing of the bodies the PC pushes
+│   │   └── push_body.h        #   Parsing of the bodies the PC and the server send
 │   └── ui/                    # Screen rendering (no hardware access)
 │       ├── ui.h               #   Public API: state structs and draw functions
 │       ├── common.*           #   Header, footer and text helpers
 │       └── dashboard.cpp, calendar_screen.cpp, tasks_screen.cpp
-├── pc/                        # Programs that run on the PC (see pc/README.md)
-│   ├── calendar_bridge/       #   Outlook calendar -> board
-│   └── tasks_server/          #   Task web page <-> board
+├── pc/                        # Runs on a Windows PC (see pc/README.md)
+│   └── calendar_bridge/       #   Outlook calendar -> board (push, local network)
+├── server/                    # Tasks server, Docker (see server/README.md)
+│   └── tasks_server/          #   Task web page; the board downloads from it
 └── tools/
     └── screenshots/           # Renders the README images on a PC
 ```
@@ -97,14 +100,18 @@ esp32-rlcd-dashboard/
 ## Getting started
 
 1. Copy `secrets.example.h` to `secrets.h` and set your 2.4 GHz WiFi credentials
-   and, for the features that need a PC program, their tokens (any long random
-   string): `CALENDAR_TOKEN` for the calendar, `TASKS_TOKEN` for the tasks. Leave a
-   token out to turn that feature off. `secrets.h` is git-ignored.
+   and, for the optional features, their settings: `CALENDAR_TOKEN` (any long
+   random string) for the calendar; `TASKS_URL` and `TASKS_TOKEN` for the tasks
+   (see [Tasks](#tasks)). Leave them out to turn that feature off. `secrets.h` is
+   git-ignored.
 2. Review `config.h` (time zone, temperature offset, intervals...).
 3. Install the **U8g2** library (Library Manager).
 4. Open `esp32-rlcd-dashboard.ino` in Arduino IDE and select:
-   - Board: **ESP32S3 Dev Module** (esp32 by Espressif >= 3.3.0)
+   - Board: **ESP32S3 Dev Module** (esp32 by Espressif, tested with 3.3.12; the tasks
+     download needs a core with `NetworkClientSecure::useBuiltinCACertBundle`)
    - Flash Size: **16MB**
+   - Partition Scheme: **16M Flash (3MB APP/9.9MB FATFS)**. With the tasks enabled
+     (HTTPS) the firmware no longer fits the default 1.2 MB app partition.
    - PSRAM: **OPI PSRAM**
    - USB CDC On Boot: **Enabled**
 5. Upload.
@@ -112,8 +119,11 @@ esp32-rlcd-dashboard/
 Or with `arduino-cli`:
 
 ```sh
-arduino-cli compile --upload -p <PORT> --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=cdc" .
+arduino-cli compile --upload -p <PORT> --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=cdc,PartitionScheme=app3M_fat9M_16MB" .
 ```
+
+Changing the partition scheme can erase what the board keeps in flash (the
+chart history): it starts again from scratch once.
 
 ## Teams calendar
 
@@ -145,22 +155,35 @@ classic app) and pushes today's meetings to the board over WiFi. See
 
 ## Tasks
 
-A list of pending tasks so they don't get forgotten. You manage them on a simple
-web page that runs on your PC (open it from the phone too) and see them on the
-board's third screen. See [`pc/tasks_server/`](pc/tasks_server/README.md) for the
-setup and the page.
+A list of pending tasks so they don't get forgotten. You manage them on a small
+web page (from the phone or any computer) and see them on the board's third
+screen. The page is the **tasks server** in [`server/`](server/README.md): a Docker
+container meant to be published on the internet (the README walks through a
+Cloudflare Tunnel, no open ports needed), or run on a PC of the same network.
+
+```
+browser ──HTTPS──► Cloudflare ──tunnel──► tasks server (Docker) ◄──HTTPS GET── board
+```
+
+The server never connects to the board: the board downloads the tasks, so it works
+behind any home router.
 
 - Each task has a text and a priority. They are shown in the order set
   by dragging them on the page (new ones go last); high priority is marked with a
   bar.
-- Sync is one way, PC => board: tasks are finished and deleted on the page. On the
-  tasks screen **BOOT** selects the next task (the list scrolls to follow it).
-- The board shows up to 20 tasks (`TASKS_MAX_ITEMS`), kept in RAM. The footer
-  warns after `TASKS_STALE_MIN` minutes without news from the PC.
-- Like the calendar, tasks travel only inside the board's [WiFi windows](#power),
-  so a change on the page reaches the board within 15 minutes (between 08:00 and
-  17:00; changes made outside those hours arrive in the first window of the morning).
-- Turned on by `TASKS_TOKEN` in `secrets.h`; the PC must send the same token.
+- Sync is one way, server => board: tasks are finished and deleted on the page. On
+  the tasks screen **BOOT** selects the next task (the list scrolls to follow it).
+- With power saving off the board asks every minute (`TASKS_POLL_SEC`); an
+  unchanged list costs a `304` with no body. With power saving on it asks once in
+  each [WiFi window](#power), so a change reaches it within 15 minutes (between 08:00
+  and 17:00; changes made outside those hours arrive in the first window of the
+  morning).
+- The board shows up to 20 tasks (`TASKS_MAX_ITEMS`), kept in RAM (downloaded again
+  right after a restart). The footer shows "Server offline since HH:MM" (power
+  saving off, after `TASKS_SERVER_OFFLINE_MIN`) or "No update from server" (power
+  saving on, after `TASKS_STALE_MIN`).
+- Turned on by `TASKS_URL` (e.g. `https://tasks.example.com`) and `TASKS_TOKEN` in
+  `secrets.h`; the token must match `TASKS_BOARD_TOKEN` on the server.
 
 ## Buttons
 
@@ -169,7 +192,7 @@ setup and the page.
 | **KEY** | Next screen | Next screen (or silences a beep) | Next screen |
 | **BOOT** | Cycles the charts: both, temperature only, humidity only | Mutes / unmutes the beeps | Selects the next task |
 
-With a single screen (no calendar and no tasks token) KEY does nothing. BOOT is
+With a single screen (no calendar and no tasks) KEY does nothing. BOOT is
 only special while the chip resets: held during a reset it enters download mode
 (see Troubleshooting).
 
@@ -188,11 +211,12 @@ Power saving is on by default (`POWER_SAVING = true` in `config.h`):
 - **WiFi**: off, except in a window that opens at minute :59, :14, :29 and :44
   and closes at :01, :16, :31 and :46 (`WIFI_WINDOW_*` in `config.h`), and only
   between 08:00 and 17:00 (`WIFI_ACTIVE_*`: the first window opens at 07:59, the
-  last one closes at 16:46). In a window the board connects, listens for the PC's
-  pushes (calendar and tasks) and, if the last sync is about an hour old,
-  re-syncs the clock via NTP (the first window of the morning, then the :59
-  ones). It switches WiFi off as soon as everything enabled has arrived, or
-  `WIFI_WINDOW_IDLE_SEC` (45 s) after opening if the PC pushes nothing. If a
+  last one closes at 16:46). In a window the board connects, re-syncs the clock
+  via NTP if the last sync is about an hour old (the first window of the morning,
+  then the :59 ones), downloads the tasks and listens for the PC's calendar push.
+  It switches WiFi off as soon as everything enabled has arrived, or
+  `WIFI_WINDOW_IDLE_SEC` (45 s) after opening if the PC pushes nothing (right
+  after the download when the calendar is off). If a
   clock sync fails, WiFi is switched on again just for it within the active hours,
   after 5 minutes at first and then every 10, 20, 40 and 60 (`NTP_RETRY_*`),
   until it works. The WiFi icon only shows while actually connected.
@@ -210,19 +234,20 @@ upload port (see Troubleshooting).
 For a board that is always plugged into USB:
 
 1. Set `POWER_SAVING = false` in `config.h` and flash the board.
-2. Set `power_saving = false` in the `[esp32]` section of `pc/config.ini`.
-3. Run `pc/install_tasks.ps1` again (the calendar task then runs every minute)
-   and restart the tasks server.
+2. With the calendar: set `power_saving = false` in the `[esp32]` section of
+   `pc/config.ini` and run `pc/install_tasks.ps1` again (the calendar task then
+   runs every minute).
 
 Then the board never sleeps, keeps WiFi connected 24/7 (reconnecting if it
-drops, re-syncing the clock every hour), the PC checks the calendar and tasks
-every minute at any hour and pushes them only when they changed, the header
-shows no battery level and there is no "No update from the PC" warning (pushes
-are no longer regular). The `WIFI_WINDOW_*` and `WIFI_ACTIVE_*` settings are
-ignored. The board keeps the calendar and tasks in RAM: when you sign in to the
-PC, it pushes everything in full (retrying every minute until the board answers);
-after a restart of the board alone they come back with the next change, or sooner
-with `resend_every_min` in `pc/config.ini`.
+drops, re-syncing the clock every hour), downloads the tasks every minute, the PC
+checks the calendar every minute at any hour and pushes it only when it changed,
+the header shows no battery level and there is no "No update from the PC" warning
+(pushes are no longer regular). The `WIFI_WINDOW_*` and `WIFI_ACTIVE_*` settings
+are ignored. The board keeps the calendar and tasks in RAM: the tasks are
+downloaded again right after a restart; the calendar comes back when you sign in
+to the PC (it pushes everything in full, retrying every minute until the board
+answers), with the next change, or sooner with `resend_every_min` in
+`pc/config.ini`.
 
 ## Troubleshooting
 

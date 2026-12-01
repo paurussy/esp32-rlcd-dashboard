@@ -1,5 +1,5 @@
 """
-logs.py - Logging for the PC programs: a rotating file in pc/logs/ and the console
+logs.py - Logging for calendar_bridge: a rotating file in pc/logs/ and the console
 """
 
 import logging

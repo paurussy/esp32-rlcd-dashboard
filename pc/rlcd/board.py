@@ -1,7 +1,8 @@
 """
 board.py - Talking to the board: its WiFi windows, its status and the pushes
 ----------------------------------------------------------------------------
-Shared by calendar_bridge (POST /calendar) and tasks_server (POST /tasks).
+Used by calendar_bridge (POST /calendar). The tasks are not pushed: the board downloads
+them from the tasks server (server/ in this repo).
 
 Every push body starts with a header line (format in src/model/push_body.h):
     v2  <pc_now_epoch>  <content_hash>  [<extra fields>]
@@ -28,8 +29,6 @@ log = logging.getLogger(__name__)
 # ---------------- Board limits (must match config.h and src/model/*.h) ----------------
 # The board keeps at most this much; anything more is wasted bytes on the air (and the
 # body must stay under MAX_BODY_BYTES in src/net/push_server.cpp).
-TASKS_MAX_ITEMS = 20         # TASKS_MAX_ITEMS in config.h
-TASK_TEXT_BYTES = 63         # Task::text[64] in src/model/tasks.h
 CALENDAR_MAX_EVENTS = 16     # CALENDAR_MAX_EVENTS in config.h
 EVENT_SUBJECT_BYTES = 63     # CalendarEvent::subject[64] in src/model/calendar.h
 EVENT_LOCATION_BYTES = 31    # CalendarEvent::location[32]
@@ -47,7 +46,7 @@ CLOSE_MARGIN_S = 5  # Stop trying this long before the board closes
 
 # With power saving off (POWER_SAVING in config.h, power_saving in the [esp32] section
 # of config.ini) the board keeps WiFi on 24/7: no windows. The PC checks every minute
-# (and the tasks server right after each change) and pushes only what the board lacks.
+# and pushes only what the board lacks.
 ALWAYS_ON_PERIOD_S = 60
 ALWAYS_ON_RETRY_FOR_S = 50  # Keep retrying a push this long, then wait for the next minute
 
@@ -93,7 +92,7 @@ def content_hash(content: str) -> str:
 def make_body(lines: list[str], extra: tuple = ()) -> str:
     """A push body: the v2 header (PC time, hash of the content, `extra` fields) and `lines`.
 
-    The hash covers the extra fields too (the board shows them: the number of pending tasks).
+    The hash covers the extra fields too (the board may show them).
     """
     content = "".join(line + "\n" for line in lines)
     extra = [str(e) for e in extra]

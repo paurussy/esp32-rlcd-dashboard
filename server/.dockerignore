@@ -1,0 +1,5 @@
+# Only tasks_server/ is copied into the image
+*
+!tasks_server/
+tasks_server/**/__pycache__/
+
