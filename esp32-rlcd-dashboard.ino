@@ -635,6 +635,41 @@ static void restoreHistory()
                 static_cast<unsigned long>(history.intervalMin), static_cast<long>(offSec / 60));
 }
 
+// ============================================================
+//                    SCREEN IN FLASH
+// ============================================================
+// The screen shown is kept in flash, so after a power cut or a reset the board comes
+// back on the same page. Written only when it changes (KEY, a meeting alert, ...):
+// a handful of writes a day, nothing for the flash.
+static Screen savedScreen = Screen::Dashboard;
+
+static bool screenEnabled(Screen s)
+{
+  return s == Screen::Dashboard || (s == Screen::Calendar && CALENDAR_ENABLED) || (s == Screen::Tasks && TASKS_ENABLED);
+}
+
+static void saveScreenIfChanged()
+{
+  if (screen == savedScreen) return;
+  Preferences prefs;
+  if (!prefs.begin("ui", false)) return;
+  prefs.putUChar("screen", static_cast<uint8_t>(screen));
+  prefs.end();
+  savedScreen = screen;
+}
+
+static void restoreScreen()
+{
+  Preferences prefs;
+  if (!prefs.begin("ui", true)) return;  // Nothing saved yet
+  const uint8_t value = prefs.getUChar("screen", static_cast<uint8_t>(Screen::Dashboard));
+  prefs.end();
+  if (value > static_cast<uint8_t>(Screen::Tasks)) return;
+  const Screen s = static_cast<Screen>(value);
+  if (!screenEnabled(s)) return;  // That screen was turned off in secrets.h since
+  screen = savedScreen = s;
+}
+
 static void printSummary()
 {
   Serial.println();
@@ -740,6 +775,7 @@ void setup()
   restoreHistory();
   if (climateValid()) history.add(temperatureC, humidityPct);
   lastMinute = currentTime.minute;
+  restoreScreen();
 
   printSummary();
   drawScreen();
@@ -860,5 +896,6 @@ void loop()
     lastSecond = currentTime.second;
     drawScreen();
   }
+  saveScreenIfChanged();
   if (mustStayAwake()) delay(LOOP_DELAY_MS);
 }
