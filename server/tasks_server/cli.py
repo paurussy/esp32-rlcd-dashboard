@@ -2,9 +2,10 @@
 tasks_server - Task list web page for the ESP32 RLCD dashboard
 --------------------------------------------------------------
 Serves a small web page, behind a password login, where you manage your pending
-tasks, and keeps them in $TASKS_DATA_DIR/tasks.json. The board downloads them (GET /api/board/tasks) every
-minute, or once per WiFi window with its power saving on: the server never connects
-to the board, so it can run anywhere the board can reach (a Docker host behind a
+tasks, and keeps them in $TASKS_DATA_DIR/tasks.json. The board keeps a WebSocket open
+(GET /api/board/ws) and gets every change at once, or downloads them (GET /api/board/tasks)
+once per WiFi window with its power saving on. The board always opens the connection:
+the server never connects to the board, so it can run anywhere the board can reach (a Docker host behind a
 Cloudflare Tunnel, or a PC on the same network).
 
 Settings come from environment variables (see settings.py and .env.example).
@@ -22,6 +23,7 @@ from http.server import ThreadingHTTPServer
 
 from .auth import Sessions
 from .board_status import BoardStatus
+from .hub import Hub
 from .settings import Settings, SettingsError
 from .store import TaskStore
 from .web import Handler
@@ -54,6 +56,8 @@ def main() -> None:
         sys.exit(f"tasks_server: cannot read {settings.data_dir}: {e}")
     Handler.store = store
     Handler.status = BoardStatus(settings.board_seen_min)
+    Handler.hub = Hub(store, Handler.status)
+    store.on_change = Handler.hub.tasks_changed  # Every change reaches the open pages and boards at once
     Handler.settings = settings
     try:
         Handler.sessions = Sessions(settings.web_password, settings.data_dir, settings.session_days)

@@ -10,6 +10,7 @@ import os
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
@@ -88,11 +89,25 @@ def clean_task(raw, where: str = "") -> dict:
     return task
 
 
+def _notifies(method):
+    """After a change went through (the lock released), tells `on_change` (the live updates)."""
+    def wrapper(self, *args, **kwargs):
+        result = method(self, *args, **kwargs)
+        if result is not None and result is not False and self.on_change:
+            self.on_change()
+        return result
+    wrapper.__name__, wrapper.__doc__ = method.__name__, method.__doc__
+    return wrapper
+
+
 class TaskStore:
     """Thread-safe: every request runs in its own thread.
 
     `revision` grows with every change (the page uses it to tell whether its view is current).
+    `on_change`, when set, is called after every change, outside the lock.
     """
+
+    on_change: Callable[[], None] | None = None
 
     def __init__(self, path: Path):
         self._path = path
@@ -172,6 +187,7 @@ class TaskStore:
             return [asdict(t) for t in self._tasks], self._revision
 
     # ----- changes -----
+    @_notifies
     def add(self, fields: dict) -> dict:
         """A new task at the end. An undo of a delete also sends `position` (index in the list),
         `created` and `done`, so the task comes back where it was."""
@@ -192,6 +208,7 @@ class TaskStore:
             self._save()
             return asdict(task)
 
+    @_notifies
     def update(self, task_id: int, fields: dict) -> dict | None:
         with self._lock:
             task = self._find(task_id)
@@ -218,6 +235,7 @@ class TaskStore:
             self._save()
             return asdict(task)
 
+    @_notifies
     def delete(self, task_id: int) -> dict | None:
         """Removes a task. Returns it with its `position`, for an undo."""
         with self._lock:
@@ -229,6 +247,7 @@ class TaskStore:
             self._save()
             return {**asdict(task), "position": position}
 
+    @_notifies
     def reorder(self, ids) -> bool:
         """Puts the pending tasks in the order of `ids` (all of them, once each).
 
@@ -254,6 +273,7 @@ class TaskStore:
             return {"format": EXPORT_FORMAT, "version": 1, "exported_at": int(time.time()),
                     "next_id": self._next_id, "tasks": [asdict(t) for t in self._tasks]}
 
+    @_notifies
     def import_tasks(self, data, mode) -> dict:
         """Loads an export (or a tasks.json). `mode`: "replace" the whole list, or "merge" (add the
         imported tasks after the current ones, skipping those already there with the same text
