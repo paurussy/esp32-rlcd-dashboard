@@ -282,11 +282,70 @@ async function api(method, path, body) {
 }
 
 async function load() {
-  const data = await api("GET", "/api/tasks");
+  applyTasks(await api("GET", "/api/tasks"));
+}
+
+function applyTasks(data) {
   data.tasks.forEach((t) => { t.description ??= ""; });  // Older servers don't send it
   Object.assign(state, { tasks: data.tasks, updatedAt: data.updated_at, revision: data.revision, board: data.board });
+  live.pending = null;
+  state.unreachable = false;
   render();
 }
+
+// Something is being typed, dragged or edited in a dialog: a new list would get in the way
+function busy() {
+  return state.dragging || $("detail").open || $("confirm").open || $("import-dialog").open || !!$("new-text").value;
+}
+
+// ---------- live updates ----------
+// A WebSocket to the server (hub.py): every change of the tasks, made here or on another
+// device, and every word from the boards arrives at once. While it is down the page
+// reloads every REFRESH_MS instead, and it reconnects (1 s, 2 s, ... up to 30 s).
+const live = { socket: null, open: false, retryMs: 1000, timer: 0, pending: null };
+
+function connectLive() {
+  clearTimeout(live.timer);
+  if (live.socket) return;
+  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  live.socket = socket;
+  socket.addEventListener("open", () => {
+    live.open = true;
+    live.retryMs = 1000;
+    state.unreachable = false;
+    renderSync();
+  });
+  socket.addEventListener("message", (event) => {
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
+    if (message.type === "tasks") {
+      if (busy()) live.pending = message;  // Applied once the person is done (see the timer below)
+      else applyTasks(message);
+    } else if (message.type === "board") {
+      state.board = message.board;
+      if (live.pending) live.pending.board = message.board;
+      renderSync();
+    }
+  });
+  socket.addEventListener("close", (event) => {
+    live.socket = null;
+    live.open = false;
+    if (event.code === 4401) {  // The session expired
+      location.assign("/login");
+      return;
+    }
+    renderSync();
+    live.timer = setTimeout(connectLive, live.retryMs);
+    live.retryMs = Math.min(live.retryMs * 2, 30000);
+  });
+}
+
+// Phones suspend the page in the background: on coming back, reconnect at once
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || live.socket) return;
+  live.retryMs = 1000;
+  connectLive();
+});
 
 // Runs a change, then refreshes; a failure shows in the toast and the list is reloaded as it really is
 async function act(change) {
@@ -569,8 +628,23 @@ function render() {
 function renderSync() {
   const box = $("sync"), text = $("sync-text"), board = state.board;
   if (!board) return;
-  // The board downloads the tasks every minute (once per WiFi window with its power saving on)
-  // and tells the server which list it holds: up_to_date compares that with the current one
+  if (state.unreachable) {  // Neither the live connection nor a reload: what we know is stale
+    box.className = "sync error";
+    box.title = "";
+    text.textContent = "The task server is not reachable · reconnecting…";
+    return;
+  }
+  // Each board tells the server which list it holds: live over its WebSocket (power saving
+  // off), or when it downloads them (once per WiFi window with power saving on).
+  // count: boards seen recently; connected: those with the WebSocket open; current: those
+  // holding the latest list (older servers only send up_to_date: one board)
+  const count = board.count ?? (board.last_seen && !board.missing ? 1 : 0);
+  const connected = board.connected ?? 0;
+  const current = board.current ?? (board.up_to_date ? count : 0);
+  const boards = (n) => `${n} board${n === 1 ? "" : "s"}`;
+  // A connected board answers the server's pings: it was checked just now
+  const checked = connected ? "just now" : minutesAgo(board.last_seen);
+  const who = connected ? ` · ${boards(connected)} connected` : count > 1 ? ` · ${boards(count)}` : "";
   let cls = "", message;
   if (!board.last_seen) {
     cls = state.tasks.length ? " pending" : "";
@@ -580,13 +654,18 @@ function renderSync() {
     message = `Board not seen since ${clock(board.last_seen)} · is it on and connected?`;
   } else if (board.up_to_date) {
     cls = " ok";
-    message = `On the board · checked ${minutesAgo(board.last_seen)}`;
+    message = `On the board · checked ${checked}${who}`;
   } else {
     cls = " pending";
-    message = `Changes reach the board on its next check · last one ${minutesAgo(board.last_seen)}`;
+    const progress = count > 1 ? `${current} of ${boards(count)} up to date` : "";
+    message = connected
+      ? `${progress || "Sending to the board"}…${who}`
+      : `${progress || "Changes reach the board on its next check"} · last one ${minutesAgo(board.last_seen)}`;
   }
   box.className = "sync" + cls;
-  text.textContent = message;
+  box.title = live.open ? "Live: changes show up here and on the boards at once"
+                        : `Not live: reloading every ${REFRESH_MS / 1000} s while it reconnects`;
+  text.textContent = live.open || !live.timer ? message : `${message} · reconnecting…`;
 }
 
 // ---------- composer ----------
@@ -679,11 +758,22 @@ $("import-file").addEventListener("change", async () => {
 
 // ---------- start ----------
 load().catch((error) => { $("sync").className = "sync error"; $("sync-text").textContent = error.message; });
-// Reload the tasks (other devices may have changed them) and the board's status, unless something is being typed
+connectLive();
+// A list that arrived live while something was being edited: shown as soon as that is over
 setInterval(() => {
-  const dialogOpen = $("detail").open || $("confirm").open || $("import-dialog").open;
-  if (!dialogOpen && !$("new-text").value) load().catch(() => {});
-  else renderSync();
+  if (live.pending && !busy()) applyTasks(live.pending);
+}, 1000);
+// Without the live connection, reload the tasks (other devices may have changed them) and
+// the boards' status, unless something is being edited
+setInterval(() => {
+  if (!live.open && !busy()) {
+    load().catch(() => {
+      state.unreachable = true;
+      renderSync();
+    });
+  } else {
+    renderSync();
+  }
 }, REFRESH_MS);
 setInterval(renderSync, 30000);
 </script>

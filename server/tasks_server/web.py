@@ -8,6 +8,9 @@ web.py - The task page, its JSON API and the board's endpoint
     GET    /healthz           "ok" (Docker health check, no login)
 
   For the page (session cookie, see auth.py; 401 without it):
+    GET    /ws                WebSocket: the tasks and the boards' status, live (see hub.py).
+                              The Origin header is required and must match: CORS does not
+                              protect WebSockets, so this is what keeps other sites out.
     GET    /api/tasks         {"tasks": [...], "updated_at", "revision", "board": {see board_status.py}}
     POST   /api/tasks         {"text", "high", "description"?} -> the new task, added at the end.
                               An undo of a delete also sends "position", "created" and "done".
@@ -18,9 +21,10 @@ web.py - The task page, its JSON API and the board's endpoint
     GET    /api/export        Every task, as a JSON file to download (same layout as tasks.json)
     POST   /api/import        {"mode": "replace"|"merge", "data": <an export or a tasks.json>}
 
-  For the board (X-Token header = TASKS_BOARD_TOKEN):
+  For the board (X-Token header = TASKS_BOARD_TOKEN; X-Board-Id = its MAC, to count boards):
     GET    /api/board/tasks   The pending tasks as text (format in board_format.py), with an
                               ETag. With If-None-Match set to the current ETag: 304, no body.
+    GET    /api/board/ws      WebSocket: the same text, sent at once on every change (hub.py)
 
 The page and its API need the session cookie that POST /login sets with the right
 password (TASKS_WEB_PASSWORD). Requests that change something must be JSON
@@ -45,9 +49,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .auth import Sessions
+from . import hub as live
 from .board_status import BoardStatus
+from .hub import Hub
 from .settings import Settings
 from .store import InvalidTask, TaskStore
+from .websocket import WebSocket, handshake_error
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +110,7 @@ class Handler(BaseHTTPRequestHandler):
     # Set by cli.main() before serving
     store: TaskStore
     status: BoardStatus
+    hub: Hub
     settings: Settings
     sessions: Sessions
     limiter: RateLimiter = RateLimiter()
@@ -295,27 +303,62 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, result if result is not True else {"ok": True})
 
     # ----- the board -----
-    def _board_tasks(self) -> None:
-        """The tasks for the board: 200 with the body and its ETag, or 304 when it already holds them."""
+    def _board_allowed(self) -> bool:
+        """The board's token (rate limited). False after answering with the error."""
         if self._rate_limited():
-            return
+            return False
         if not tokens_match(self.headers.get("X-Token", ""), self.settings.board_token):
             self._refuse_token("board token")
+            return False
+        return True
+
+    def _board_id(self) -> str:
+        return BoardStatus.board_id(self.headers.get("X-Board-Id", ""), self._client_ip(),
+                                    self.headers.get("User-Agent", ""))
+
+    def _board_tasks(self) -> None:
+        """The tasks for the board: 200 with the body and its ETag, or 304 when it already holds them."""
+        if not self._board_allowed():
             return
         body, key = self.store.board_body()
         etag = f'"{key}"'
         client = self.headers.get("User-Agent", "")
         sent = [tag.strip().removeprefix("W/") for tag in self.headers.get("If-None-Match", "").split(",")]
+        self.status.seen(self._board_id(), key, client)
+        self.hub.board_changed()
         if etag in sent:
-            self.status.seen(key, client)
             self.send_response(304)
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
-        self.status.seen(key, client)
         log.info("Board %s downloaded the tasks (%s)", self._client_ip(), key)
         self._send(200, body.encode("utf-8"), "text/plain; charset=utf-8", {"ETag": etag})
+
+    # ----- WebSockets (hub.py) -----
+    def _websocket(self) -> WebSocket | None:
+        """Accepts the upgrade, or answers 400 / 426 and returns None."""
+        problem = handshake_error(self.headers)
+        if problem:
+            extra = {"Sec-WebSocket-Version": "13"} if "version" in problem else None
+            self._send(426 if extra else 400, json.dumps({"error": problem}).encode(), "application/json", extra)
+            return None
+        return WebSocket.upgrade(self, live.MAX_MESSAGE, live.IDLE_TIMEOUT_S, self._client_ip())
+
+    def _board_ws(self) -> None:
+        if not self._board_allowed() or (ws := self._websocket()) is None:
+            return
+        self.hub.serve_board(ws, self._board_id(), self.headers.get("User-Agent", ""))
+
+    def _page_ws(self) -> None:
+        # Browsers always send Origin on a WebSocket; without it the request is not from the page
+        if not self.headers.get("Origin"):
+            self._error(403, "Origin required")
+            return
+        if not self._api_allowed() or (ws := self._websocket()) is None:
+            return
+        cookie = self.headers.get("Cookie", "")
+        self.hub.serve_page(ws, lambda: self.sessions.from_headers(cookie))
 
     # ----- routes -----
     def do_HEAD(self):
@@ -344,12 +387,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, b"ok\n", "text/plain")
         elif path == "/api/board/tasks":
             self._board_tasks()
+        elif path == "/api/board/ws":
+            self._board_ws()
+        elif path == "/ws":
+            self._page_ws()
         elif path == "/api/tasks":
             if self._api_allowed():
-                tasks, revision = self.store.snapshot()
-                _, key = self.store.board_body()
-                self._json(200, {"tasks": tasks, "updated_at": self.store.updated_at, "revision": revision,
-                                 "board": self.status.snapshot(key)})
+                self._json(200, self.hub.page_state())
         elif path == "/api/export":
             if self._api_allowed():
                 name = time.strftime("tasks-%Y-%m-%d.json")

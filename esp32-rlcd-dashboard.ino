@@ -21,7 +21,7 @@
   WiFi is only on during short windows (see WIFI_WINDOW_PERIOD_MIN) to take the
   calendar from the PC, download the tasks and, once an hour, re-sync the clock.
   With POWER_SAVING off (config.h) the board stays awake with WiFi connected
-  24/7, the PC pushes only what changed, the tasks are downloaded every minute
+  24/7, the PC pushes only what changed, the tasks arrive live
   and no battery level is shown.
 
   All settings live in config.h; WiFi credentials go in secrets.h
@@ -270,6 +270,7 @@ static bool ntpRetryDue()
 static void closeWindow()
 {
   if (PUSH_ENABLED) pushServerStop();
+  if (TASKS_ENABLED) tasksLiveStop();
   wifiOff();
   windowOpen = false;
   closeAtMs = 0;
@@ -369,7 +370,7 @@ static void checkWifiLink()
 
 // Without power saving: WiFi always up. Connects when it is not (see checkWifiLink for drops)
 // and re-syncs the clock when due (after a failure, with the growing waits of ntpRetryMin).
-// The tasks are downloaded from loop(), every TASKS_POLL_SEC.
+// The tasks arrive live (or every TASKS_POLL_SEC), started from loop().
 static void keepWifiUp()
 {
   if (!wifiConfigured()) return;
@@ -682,7 +683,7 @@ static void printSummary()
   if (POWER_SAVING) Serial.printf("Battery : %.2f V (%d %%)\n", battery.voltage(), battery.percent());
   Serial.printf("WiFi    : %s\n", wifiConnected() ? WiFi.localIP().toString().c_str() : "off");
   Serial.printf("Power   : %s\n", POWER_SAVING ? "saving (light sleep, WiFi windows)"
-                                               : "always on (WiFi 24/7, PC pushes on changes, tasks every minute)");
+                                               : "always on (WiFi 24/7, PC pushes on changes, tasks live)");
   char windows[32] = "WiFi always on";
   if (POWER_SAVING) {
     snprintf(windows, sizeof(windows), "WiFi windows every %lu min",
@@ -693,7 +694,7 @@ static void printSummary()
     Serial.printf("Calendar: http://%s.local/calendar (%s)\n", MDNS_HOSTNAME, windows);
   }
   if (TASKS_ENABLED) {
-    Serial.printf("Tasks   : %s (%s)\n", TASKS_URL, POWER_SAVING ? windows : "downloaded every minute");
+    Serial.printf("Tasks   : %s (%s)\n", TASKS_URL, POWER_SAVING ? windows : "live over a WebSocket");
   }
 }
 
@@ -873,11 +874,15 @@ void loop()
     checkWifiLink();
     if (windowOpen != wasOpen) redraw = true;
   }
-  // Without power saving the tasks are downloaded every TASKS_POLL_SEC (a 304 when unchanged),
-  // in the background: handleTasksFetch() picks up the result in a later pass.
-  if (!POWER_SAVING && TASKS_ENABLED && windowOpen && wifiConnected() && !tasksFetchBusy() &&
-      now - lastTasksFetchMs >= TASKS_POLL_SEC * 1000UL) {
-    fetchTasks();
+  // Without power saving the tasks arrive live (a WebSocket kept open in the background) or,
+  // when the server has no live updates, are downloaded every TASKS_POLL_SEC (a 304 when
+  // unchanged). Either way handleTasksFetch() picks up what arrived in a later pass.
+  if (!POWER_SAVING && TASKS_ENABLED && windowOpen && wifiConnected()) {
+    if (!tasksLiveUnsupported()) {
+      tasksLiveStart(tasks, nowEpoch());  // Only the first call acts: it then reconnects by itself
+    } else if (!tasksFetchBusy() && now - lastTasksFetchMs >= TASKS_POLL_SEC * 1000UL) {
+      fetchTasks();
+    }
   }
   if (timerWake || now - lastClockPollMs >= CLOCK_POLL_MS) {
     lastClockPollMs = now;

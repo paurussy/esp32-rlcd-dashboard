@@ -20,32 +20,36 @@ described here), a VPS, or a PC on the same network as the board.
 ## How it works
 
 ```
- phone / PC browser ──HTTPS──┐
-                             ▼
-                    Cloudflare (TLS, WAF)
-                             │  Cloudflare Tunnel (outbound only: no open ports)
- ┌─ Docker host ─────────────┼──────────────────────┐
- │                  cloudflared ──HTTP──► tasks:8765 │  tasks.json in a volume
- └───────────────────────────────────────▲──────────┘
-                                         │
-       ESP32 board ──HTTPS GET /api/board/tasks (every minute, or every WiFi window)
+ phone / PC browser ──HTTPS + WebSocket──┐
+                                        ▼
+                               Cloudflare (TLS, WAF)
+                                        │  Cloudflare Tunnel (outbound only: no open ports)
+ ┌─ Docker host ────────────────────────┼──────────────────────┐
+ │                             cloudflared ──HTTP──► tasks:8765 │  tasks.json in a volume
+ └──────────────────────────────────────────────────▲──────────┘
+                                                    │
+   ESP32 board(s) ──WebSocket /api/board/ws (kept open), or HTTPS GET /api/board/tasks
 ```
 
-The server never connects to the board: **the board asks for the tasks**. That is
+The server never connects to the board: **the board opens the connection**. That is
 what lets the server live on the internet while the board sits behind a home router
 (NAT), and it works the same with the server on the local network.
 
-- **Power saving off** (`POWER_SAVING = false` in `config.h`): the board keeps WiFi
-  on and asks every minute (`TASKS_POLL_SEC`). A change on the page reaches it
-  within a minute.
+- **Power saving off** (`POWER_SAVING = false` in `config.h`): the board keeps a
+  WebSocket open to the server (`TASKS_LIVE`). A change on the page reaches it
+  within a second, and the page shows at once that it got there.
 - **Power saving on**: the board only switches WiFi on in short windows (every
-  15 min, during the active hours, see `WIFI_WINDOW_*` in `config.h`) and asks once
-  in each of them. Changes reach it in the next window.
+  15 min, during the active hours, see `WIFI_WINDOW_*` in `config.h`) and downloads
+  the tasks once in each of them. Changes reach it in the next window.
 
-Each request carries the hash of the list the board holds (`If-None-Match`). When
-nothing changed the server answers `304 Not Modified` with no body, so checking
-every minute costs a few hundred bytes. The page shows whether the board holds the
-latest list and when it last asked.
+The page keeps a WebSocket open too: a change made on another phone or PC shows up
+at once, and so does every board connecting, leaving or confirming a new list.
+
+Each download carries the hash of the list the board holds (`If-None-Match`). When
+nothing changed the server answers `304 Not Modified` with no body. The page shows
+whether the boards hold the latest list, when they were last heard from and how many
+are connected (each board sends its MAC address in `X-Board-Id`, so several boards
+can show the same list).
 
 Sync is one way, server → board: the board only displays the tasks; adding,
 finishing and deleting them is done on the page.
@@ -59,10 +63,12 @@ server/
     ├── cli.py            # Entry point: settings, HTTP server
     ├── settings.py       # Environment variables
     ├── auth.py           # Password and login sessions (signed cookie)
-    ├── web.py            # Login, the page, its JSON API and the board's endpoint
+    ├── web.py            # Login, the page, its JSON API and the board's endpoints
+    ├── hub.py            # Live updates: the open WebSockets, broadcasts and pings
+    ├── websocket.py      # Minimal WebSocket (RFC 6455) on top of http.server
     ├── store.py          # The tasks (tasks.json, atomic writes, .bak)
     ├── board_format.py   # The text body the board downloads
-    ├── board_status.py   # The board's last request (shown on the page)
+    ├── board_status.py   # Each board's last word (shown on the page)
     └── static/           # index.html (the page), login.html
 ```
 
@@ -149,6 +155,9 @@ your host name.
      off for the zone, *Security → Bots*).
 
    The endpoint is still protected by the board's token and the server's rate limit.
+   The rule also covers the board's WebSocket (`/api/board/ws`). Cloudflare Tunnels
+   carry WebSockets with no setting to change; the server pings every 25 s, so
+   Cloudflare's 100 s idle limit never closes them.
 5. **Optional: Cloudflare Access in front of the page.** *Zero Trust → Access →
    Applications → Self-hosted* for `tasks.example.com`, with an *Allow* policy for
    your email, plus a second application (or a *Bypass* policy) for the path
@@ -160,7 +169,9 @@ your host name.
 Using your own reverse proxy (nginx, Traefik, Caddy) instead: start only the
 `tasks` service, publish its port to the proxy and forward `Host` unchanged. The
 proxy must not cache `/api/board/tasks` (the server sends `Cache-Control:
-no-store`).
+no-store`), must pass WebSocket upgrades on `/ws` and `/api/board/ws` (nginx:
+`proxy_http_version 1.1` and the `Upgrade` / `Connection` headers) and must not cut
+idle connections before 75 s.
 
 ## Pointing the board at it
 
@@ -173,7 +184,8 @@ In the firmware's `secrets.h` (copy of `secrets.example.h`):
 
 Both turn the tasks screen on; leave either out to disable it. Flash the board and
 watch the serial monitor: `[tasks] Received 3 tasks` on the first download, then
-nothing while the list is unchanged (`304`). HTTPS adds about 180 KB to the
+`[tasks] Live: connected, changes arrive at once` (power saving off) and a new
+`Received` line each time the list changes. HTTPS adds about 180 KB to the
 firmware: use the *16M Flash (3MB APP/9.9MB FATFS)* partition scheme (see the main
 [README](../README.md#getting-started)).
 
@@ -197,9 +209,13 @@ that browser; **Log out** (top right) ends it. Each task has a text and a priori
   done, the day it was marked as done.
 - Marking a task as done, moving it back to pending, deleting it and "Clear all"
   ask for confirmation first (and can still be undone from the message after).
-- The line at the top tells whether the board holds the latest list ("On the board
-  · checked 1 min ago"), whether a change is still waiting for its next check, or
-  whether the board has not asked for a while.
+- The line at the top tells whether the boards hold the latest list and how many are
+  connected ("On the board · checked just now · 2 boards connected"), whether a
+  change is still on its way ("1 of 2 boards up to date", or with power saving
+  "Changes reach the board on its next check"), or whether no board has been heard
+  from for a while. Changes made on other devices show up without reloading; if the
+  live connection drops the line says "reconnecting…" and the page reloads every
+  15 s until it is back.
 - **Export** downloads every task (pending and done) as a JSON file, in the same
   layout as `tasks.json`. **Import** loads such a file and asks what to do:
   **Merge** adds the imported tasks after the current ones, skipping those already
@@ -231,6 +247,22 @@ All bodies are UTF-8. Every response carries `Cache-Control: no-store`.
 - `304 Not Modified` when `If-None-Match` carries the current `ETag`.
 - `401` wrong token, `429` too many wrong tokens from that IP (wait a minute).
 
+Optional `X-Board-Id: <MAC address in hex>` tells boards apart on the page (without
+it, by IP and `User-Agent`).
+
+`GET /api/board/ws` (WebSocket upgrade) with the same headers keeps the board up to
+date live. Text messages:
+
+| From | Message | Meaning |
+| ---- | ------- | ------- |
+| board | `hash <hash>` | Right after connecting: the list it holds (`-` for none) |
+| server | `ok` | It holds the current list |
+| server | the body above | A new list: right after `hash` if it differs, then on every change of what the board shows |
+| board | `got <hash>` | After each list: the page counts it as up to date |
+
+The server pings every 25 s and drops a connection silent for 75 s. At most 10
+boards and 50 pages are connected at once.
+
 ```sh
 curl -i -H "X-Token: $TASKS_BOARD_TOKEN" https://tasks.example.com/api/board/tasks
 curl -i -H "X-Token: $TASKS_BOARD_TOKEN" -H 'If-None-Match: "<etag from above>"' \
@@ -254,7 +286,8 @@ a body must be `Content-Type: application/json`.
 
 | Method and path | Body | Answer |
 | --------------- | ---- | ------ |
-| `GET /api/tasks` | | `{"tasks": [...], "updated_at", "revision", "board": {"last_seen", "up_to_date", "missing", ...}}` |
+| `GET /api/tasks` | | `{"tasks": [...], "updated_at", "revision", "board": {"last_seen", "up_to_date", "missing", "count", "connected", "current", "boards": [...]}}` |
+| `GET /ws` | WebSocket upgrade (`Origin` required) | JSON messages: `{"type": "tasks", ...}` (same fields as `GET /api/tasks`) on connecting and after every change, `{"type": "board", "board"}` when a board connects, leaves or reports; closed with `4401` when the session expires |
 | `POST /api/tasks` | `{"text", "high"?, "description"?}` | The new task (added at the end) |
 | `POST /api/tasks/order` | `{"ids": [...]}` (every pending task, once) | `{"ok": true}` |
 | `PATCH /api/tasks/<id>` | Any of `text`, `description`, `high`, `done` | The task |
@@ -287,14 +320,15 @@ The page is on the internet, so:
   (`TASKS_TRUST_PROXY`).
 - **Browser protections**: changes must be JSON (other sites cannot send it
   without a CORS preflight, never granted), the `Origin` must match (also on the
-  login), unknown host names are refused, and the pages are sent with a Content
+  login, and it is required on the page's WebSocket, which CORS does not protect), unknown host names are refused, and the pages are sent with a Content
   Security Policy, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`.
 - **Container hardening**: runs as an unprivileged user, read-only root file
   system, all capabilities dropped, `no-new-privileges`; only `/data` is writable.
   The tunnel token is only given to the `cloudflared` container.
 - **What the server stores**: the tasks (with their descriptions) in
   `/data/tasks.json`, in clear text, and the session key. No sessions, no
-  passwords. Nothing about the board but its last request, in memory.
+  passwords. Nothing about the boards but their last request and MAC address, in
+  memory.
 - For more, put Cloudflare Access in front of the page
   ([step 5](#publishing-it-with-cloudflare-tunnel)).
 
@@ -377,4 +411,6 @@ It listens on all interfaces, port 8765. To reach it from the board, use
 | Board: `Server answered 401` | `TASKS_TOKEN` in `secrets.h` differs from `TASKS_BOARD_TOKEN`. |
 | Board: `Server answered 403` | Cloudflare's bot protection answered instead of the server: add the WAF skip rule ([step 4](#publishing-it-with-cloudflare-tunnel)) or a Bypass in Access. |
 | Board: `Server unreachable: connection refused / ... failed` | Wrong `TASKS_URL`, no internet on the board's WiFi, or (HTTPS) the board's clock is far off: it needs NTP or a kept RTC to check the certificate. |
+| Board: `Live: the server answered 404 ...` | The server is older than the firmware: update it. Meanwhile the board downloads every minute. |
+| Page: "reconnecting…" that never ends | A proxy in front of the server does not pass WebSockets (see [your own reverse proxy](#publishing-it-with-cloudflare-tunnel)). The page still reloads every 15 s. |
 | Page: "Board not seen since ..." | The board is off, out of WiFi, or (power saving on) outside its active hours. Its screen shows "Server offline since ..." when the problem is on the other side. |

@@ -7,7 +7,7 @@ Desk clock and indoor climate dashboard for the
 - Large clock from the on-board PCF85063 RTC, re-synced via NTP every hour
 - Low power by design: one screen refresh per minute, CPU light sleep, no
   Bluetooth, WiFi on only in short windows (see [Power](#power)); for a board
-  always on USB, power saving can be turned off (WiFi 24/7, updates every minute)
+  always on USB, power saving can be turned off (WiFi 24/7, tasks live, calendar every minute)
 - Full date line
 - Temperature and humidity (SHTC3) with comfort labels, min/max and a chart that always fills its width (1 min per point at first, then 5 min, up to 15 min per point for ~22 h)
 - Header with WiFi signal strength (only while connected), page dots and
@@ -162,19 +162,21 @@ container meant to be published on the internet (the README walks through a
 Cloudflare Tunnel, no open ports needed), or run on a PC of the same network.
 
 ```
-browser ──HTTPS──► Cloudflare ──tunnel──► tasks server (Docker) ◄──HTTPS GET── board
+browser ──HTTPS/WSS──► Cloudflare ──tunnel──► tasks server (Docker) ◄──WSS / HTTPS GET── board
 ```
 
-The server never connects to the board: the board downloads the tasks, so it works
-behind any home router.
+The server never connects to the board: the board opens the connection (a
+WebSocket it keeps open, or a download), so it works behind any home router.
 
 - Each task has a text and a priority. They are shown in the order set
   by dragging them on the page (new ones go last); high priority is marked with a
   bar.
 - Sync is one way, server => board: tasks are finished and deleted on the page. On
   the tasks screen **BOOT** selects the next task (the list scrolls to follow it).
-- With power saving off the board asks every minute (`TASKS_POLL_SEC`); an
-  unchanged list costs a `304` with no body. With power saving on it asks once in
+- With power saving off the board keeps a WebSocket open to the server
+  (`TASKS_LIVE`): a change on the page shows up on the board within a second, and
+  the page shows at once that it got there. (A server without it is asked every
+  minute instead, `TASKS_POLL_SEC`.) With power saving on it asks once in
   each [WiFi window](#power), so a change reaches it within 15 minutes (between 08:00
   and 17:00; changes made outside those hours arrive in the first window of the
   morning).
@@ -239,7 +241,7 @@ For a board that is always plugged into USB:
    runs every minute).
 
 Then the board never sleeps, keeps WiFi connected 24/7 (reconnecting if it
-drops, re-syncing the clock every hour), downloads the tasks every minute, the PC
+drops, re-syncing the clock every hour), gets the tasks live over a WebSocket, the PC
 checks the calendar every minute at any hour and pushes it only when it changed,
 the header shows no battery level and there is no "No update from the PC" warning
 (pushes are no longer regular). The `WIFI_WINDOW_*` and `WIFI_ACTIVE_*` settings

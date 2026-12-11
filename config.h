@@ -78,8 +78,8 @@ constexpr uint8_t I2C_ADDR_ES8311   = 0x18;  // Audio codec (speaker)
 // false: for a board that is always on USB. WiFi stays connected 24/7 (reconnecting
 //       if it drops), the board never sleeps, the clock shows the seconds and the
 //       screen is redrawn every second, the PC checks every minute at any hour
-//       and pushes only what changed, the board downloads the tasks every minute
-//       (TASKS_POLL_SEC), the header shows no battery level and there is no
+//       and pushes only what changed, the tasks arrive live over a WebSocket
+//       (TASKS_LIVE), the header shows no battery level and there is no
 //       "No update from the PC" warning. The WIFI_WINDOW_* and WIFI_ACTIVE_*
 //       settings are ignored.
 // Must match power_saving in the [esp32] section of pc/config.ini (then run
@@ -160,7 +160,8 @@ constexpr float BATTERY_FULL_ABOVE_V   = 4.15f; // Above this: charging / charge
 // http://<MDNS_HOSTNAME>.local/calendar. Enabled by CALENDAR_TOKEN in secrets.h; it
 // also enables the speaker (meeting beeps). The board only listens during the WiFi
 // windows, so the PC must push inside them.
-// Tasks: the board downloads them from the tasks server (server/) at TASKS_URL.
+// Tasks: the board gets them from the tasks server (server/) at TASKS_URL, live over a
+// WebSocket without POWER_SAVING, or downloaded once per WiFi window with it.
 // Enabled by TASKS_URL and TASKS_TOKEN in secrets.h.
 // Each feature adds a screen; with more than one, the KEY button switches between them.
 constexpr bool CALENDAR_ENABLED = sizeof(CALENDAR_TOKEN) > 1;
@@ -183,8 +184,16 @@ constexpr uint32_t CALENDAR_STALE_MIN        = 35;
 constexpr int      TASKS_MAX_ITEMS = 20;  // Kept in RAM (server/tasks_server/board_format.py must use the same)
 // Warn when no download succeeded for this long (two missed 15 min windows). Only with POWER_SAVING.
 constexpr uint32_t TASKS_STALE_MIN = 35;
-// Without POWER_SAVING: how often the tasks are downloaded (a 304 with no body when unchanged),
-// and after how long without an answer the screen shows "Server offline since HH:MM".
+// Without POWER_SAVING the board keeps a WebSocket open to the server (live updates): a
+// change on the page shows up within a second. The server pings it every 25 s; after
+// TASKS_WS_PING_TIMEOUT_SEC of silence the connection is taken as lost and opened again,
+// after 5 s and then longer waits, up to TASKS_WS_RECONNECT_MAX_SEC.
+constexpr bool     TASKS_LIVE = true;
+constexpr uint32_t TASKS_WS_PING_TIMEOUT_SEC = 75;
+constexpr uint32_t TASKS_WS_RECONNECT_MAX_SEC = 60;
+// Without POWER_SAVING and without live updates (TASKS_LIVE off, or a server without
+// them): how often the tasks are downloaded (a 304 with no body when unchanged).
+// After how long without hearing from the server the screen shows "Server offline since HH:MM".
 constexpr uint32_t TASKS_POLL_SEC = 60;
 constexpr uint32_t TASKS_SERVER_OFFLINE_MIN = 3;
 // Per request (connection, TLS handshake and answer each get this long)
