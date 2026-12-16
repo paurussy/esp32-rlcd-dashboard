@@ -9,7 +9,7 @@ Desk clock and indoor climate dashboard for the
   Bluetooth, WiFi on only in short windows (see [Power](#power)); for a board
   always on USB, power saving can be turned off (WiFi 24/7, tasks live, calendar every minute)
 - Full date line
-- Temperature and humidity (SHTC3) with comfort labels, min/max and a chart that always fills its width (1 min per point at first, then 5 min, up to 15 min per point for ~22 h)
+- Temperature and humidity (SHTC3) with comfort labels, min/max and a chart that always fills its width (1 min per point at first, then 5 min, up to 15 min per point for 24 h; the first 10 min after power-on are left out while the board warms up)
 - Header with WiFi signal strength (only while connected), page dots and
   battery level; footer with IP (or last clock sync) and uptime
 - Daily Teams/Outlook calendar: the meeting in progress and the next ones, with a

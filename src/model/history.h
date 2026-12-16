@@ -24,15 +24,21 @@ struct History {
   int count = 0;
   uint32_t intervalMin = HISTORY_LEVELS_MIN[0];  // Minutes covered by each point
 
-  // Records a one-minute reading; every intervalMin readings become one point.
+  // Records one minute; every intervalMin minutes become one point, the average of
+  // their readings. NAN marks a minute without a usable reading (a gap if no minute
+  // of the point has one).
   void add(float temperatureC, float humidityPct)
   {
-    pendingT += temperatureC;
-    pendingH += humidityPct;
+    if (!isnan(temperatureC) && !isnan(humidityPct)) {
+      pendingT += temperatureC;
+      pendingH += humidityPct;
+      pendingReadings++;
+    }
     if (++pending < intervalMin) return;
 
-    push(pendingT / pending, pendingH / pending);
-    pending = 0;
+    if (pendingReadings) push(pendingT / pendingReadings, pendingH / pendingReadings);
+    else                 push(NAN, NAN);
+    pending = pendingReadings = 0;
     pendingT = pendingH = 0;
   }
 
@@ -41,7 +47,7 @@ struct History {
   void addGap(uint32_t minutes)
   {
     minutes += pending;  // The readings of an unfinished point are lost with it
-    pending = 0;
+    pending = pendingReadings = 0;
     pendingT = pendingH = 0;
     // Each point takes intervalMin minutes, which grows as the history coarsens
     for (int i = 0; minutes >= intervalMin && i < HISTORY_SIZE * HISTORY_LEVELS; i++) {
@@ -78,7 +84,7 @@ struct History {
   // Sanity check of a copy restored from flash.
   bool valid() const
   {
-    if (count < 0 || count > HISTORY_SIZE || pending >= intervalMin) return false;
+    if (count < 0 || count > HISTORY_SIZE || pending >= intervalMin || pendingReadings > pending) return false;
     for (int i = 0; i < HISTORY_LEVELS; i++) {
       if (HISTORY_LEVELS_MIN[i] == intervalMin) return true;
     }
@@ -87,7 +93,8 @@ struct History {
 
 private:
   float pendingT = 0, pendingH = 0;
-  uint32_t pending = 0;
+  uint32_t pending = 0;          // Minutes recorded towards the next point
+  uint32_t pendingReadings = 0;  // Of those, the ones with a reading
 
   // Average of the points that are not gaps (a gap if all of them are).
   static float mean(const float *v, int n)

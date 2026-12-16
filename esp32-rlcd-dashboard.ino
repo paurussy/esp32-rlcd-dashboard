@@ -5,7 +5,7 @@
 
     - Large clock from the PCF85063 RTC, kept in time via NTP
     - Date line
-    - Temperature and humidity (SHTC3) with a ~22 h chart
+    - Temperature and humidity (SHTC3) with a 24 h chart
     - Header with WiFi signal (only while connected) and battery level
     - Today's Teams/Outlook meetings pushed from a PC (pc/calendar_bridge),
       with beeps 5 minutes before and at the start
@@ -615,6 +615,15 @@ static void saveHistory()
   prefs.end();
 }
 
+// The minute's reading for the charts. While the board warms up after power-on the
+// minute is recorded as a gap, so the chart keeps its time scale. (millis() keeps
+// counting through light sleep.)
+static void recordHistory()
+{
+  if (millis() < HISTORY_WARMUP_MIN * 60000UL) history.add(NAN, NAN);
+  else if (climateValid()) history.add(temperatureC, humidityPct);
+}
+
 // After a restart: the history saved last, with a gap for the time the board was off.
 static void restoreHistory()
 {
@@ -774,7 +783,7 @@ void setup()
   }
 
   restoreHistory();
-  if (climateValid()) history.add(temperatureC, humidityPct);
+  recordHistory();
   lastMinute = currentTime.minute;
   restoreScreen();
 
@@ -814,7 +823,7 @@ static bool mustStayAwake()
 static void onMinute()
 {
   readSensors();
-  if (climateValid()) history.add(temperatureC, humidityPct);
+  recordHistory();
   if (currentTime.minute % HISTORY_SAVE_EVERY_MIN == 0) saveHistory();
   if (alertsMuted && currentTime.day != mutedDay) alertsMuted = false;  // New day: beeps back on
   if (CALENDAR_ENABLED) {

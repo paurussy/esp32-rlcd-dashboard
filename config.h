@@ -136,13 +136,16 @@ constexpr float TEMP_OFFSET_C = -2.0f;
 
 // The charts always fill their width. With HISTORY_SIZE points they start at one
 // point per minute and, whenever full, merge into the next resolution (each one
-// a multiple of the previous): 88 min, then 7 h, then 22 h, which then scrolls.
-constexpr int      HISTORY_SIZE = 88;
+// a multiple of the previous): 96 min, then 8 h, then 24 h, which then scrolls.
+constexpr int      HISTORY_SIZE = 96;
 constexpr int      HISTORY_LEVELS = 3;
 constexpr uint32_t HISTORY_LEVELS_MIN[HISTORY_LEVELS] = {1, 5, 15};
 // The history is saved in flash this often (and restored after a restart, with a gap
 // for the time the board was off): 96 small writes a day, nothing for the flash.
 constexpr uint32_t HISTORY_SAVE_EVERY_MIN = 15;
+// After power-on the readings are left out of the charts for this long (shown as a
+// gap) while the board warms up and the sensor settles.
+constexpr uint32_t HISTORY_WARMUP_MIN = 10;
 
 // ============================================================
 //                          BATTERY
